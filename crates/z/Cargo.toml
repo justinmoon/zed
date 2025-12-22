@@ -30,6 +30,16 @@ languages = { workspace = true, features = ["load-grammars"] }
 node_runtime.workspace = true
 fs.workspace = true
 
+# LSP support
+lsp.workspace = true
+project.workspace = true
+futures.workspace = true
+text.workspace = true
+log.workspace = true
+anyhow.workspace = true
+clock.workspace = true
+collections.workspace = true
+
 
 
 [dev-dependencies]

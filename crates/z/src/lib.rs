@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -17,7 +18,10 @@ pub use assets::Assets;
 
 pub mod file_finder;
 pub mod leader_menu;
+pub mod lsp;
 pub mod test;
+
+use lsp::{DirectLspClient, LspClient, LspClientAdapter};
 
 use file_finder::FileFinder;
 use leader_menu::{LeaderMenu, LeaderMenuItem};
@@ -53,6 +57,8 @@ pub struct ZWindow {
     pub working_dir: PathBuf,
     leader_menu: Option<Entity<LeaderMenu>>,
     file_finder: Option<Entity<FileFinder>>,
+    #[allow(dead_code)]
+    lsp_client: Option<Arc<dyn LspClient>>,
 }
 
 impl ZWindow {
@@ -97,6 +103,25 @@ impl ZWindow {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
+        let lsp_client: Option<Arc<dyn LspClient>> = if std::env::var("STOA_LSP_SOCKET").is_ok() {
+            None
+        } else {
+            Some(Arc::new(DirectLspClient::new(&working_dir, cx)))
+        };
+
+        if let Some(client) = &lsp_client {
+            let adapter = Rc::new(LspClientAdapter::new(client.clone(), path.clone()));
+
+            editor.update(cx, |editor, _| {
+                editor.set_completion_provider(Some(adapter.clone()));
+                editor.set_semantics_provider(Some(adapter));
+            });
+
+            let language_id = detect_language_id(&path);
+            let buffer_text = buffer.read(cx).text();
+            client.did_open(&path, &buffer_text, &language_id);
+        }
+
         Self {
             path,
             buffer,
@@ -105,6 +130,7 @@ impl ZWindow {
             working_dir,
             leader_menu: None,
             file_finder: None,
+            lsp_client,
         }
     }
 
@@ -298,4 +324,23 @@ pub fn load_keymaps(cx: &mut App) {
         ToggleLeaderMenu,
         Some("vim_mode == normal"),
     )]);
+}
+
+fn detect_language_id(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| match ext {
+            "rs" => "rust",
+            "ts" => "typescript",
+            "tsx" => "typescriptreact",
+            "js" => "javascript",
+            "jsx" => "javascriptreact",
+            "py" => "python",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+            _ => "plaintext",
+        })
+        .unwrap_or("plaintext")
+        .to_string()
 }

@@ -20585,13 +20585,19 @@ dependencies = [
 name = "z"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "assets",
+ "clock",
+ "collections",
  "editor",
  "env_logger 0.11.8",
  "fs",
+ "futures 0.3.31",
  "gpui",
  "language",
  "languages",
+ "log",
+ "lsp",
  "multi_buffer",
  "node_runtime",
  "parking_lot",
@@ -20599,6 +20605,7 @@ dependencies = [
  "release_channel",
  "semver",
  "settings",
+ "text",
  "theme",
  "ui",
  "vim",
