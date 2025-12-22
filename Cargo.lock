@@ -20582,6 +20582,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "z"
+version = "0.1.0"
+dependencies = [
+ "editor",
+ "gpui",
+ "language",
+ "multi_buffer",
+ "settings",
+ "theme",
+]
+
+[[package]]
 name = "zbus"
 version = "5.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

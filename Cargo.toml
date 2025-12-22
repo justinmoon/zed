@@ -227,6 +227,9 @@ members = [
 
     "tooling/perf",
     "tooling/xtask",
+
+    # Standalone experiments
+    "crates/z",
 ]
 default-members = ["crates/zed"]
 
