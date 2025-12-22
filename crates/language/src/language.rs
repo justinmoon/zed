@@ -74,7 +74,10 @@ pub use toolchain::{
     LanguageToolchainStore, LocalLanguageToolchainStore, Toolchain, ToolchainList, ToolchainLister,
     ToolchainMetadata, ToolchainScope,
 };
+#[cfg(feature = "wasm-grammars")]
 use tree_sitter::{self, Query, QueryCursor, WasmStore, wasmtime};
+#[cfg(not(feature = "wasm-grammars"))]
+use tree_sitter::{self, Query, QueryCursor};
 use util::rel_path::RelPath;
 use util::serde::default_true;
 
@@ -101,11 +104,16 @@ where
     F: FnOnce(&mut Parser) -> R,
 {
     let mut parser = PARSERS.lock().pop().unwrap_or_else(|| {
-        let mut parser = Parser::new();
-        parser
-            .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
-            .unwrap();
-        parser
+        #[cfg(feature = "wasm-grammars")]
+        {
+            let mut parser = Parser::new();
+            parser
+                .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
+                .unwrap();
+            parser
+        }
+        #[cfg(not(feature = "wasm-grammars"))]
+        Parser::new()
     });
     parser.set_included_ranges(&[]).unwrap();
     let result = func(&mut parser);
@@ -123,6 +131,7 @@ where
 
 static NEXT_LANGUAGE_ID: AtomicUsize = AtomicUsize::new(0);
 static NEXT_GRAMMAR_ID: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "wasm-grammars")]
 static WASM_ENGINE: LazyLock<wasmtime::Engine> = LazyLock::new(|| {
     wasmtime::Engine::new(&wasmtime::Config::new()).expect("Failed to create Wasmtime engine")
 });

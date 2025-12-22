@@ -25,6 +25,7 @@ test-support = [
     "settings/test-support",
     "util/test-support",
 ]
+wasm-grammars = []
 
 [dependencies]
 anyhow.workspace = true

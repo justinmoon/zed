@@ -10,8 +10,10 @@ test:
     cd {{zed_root}} && cargo test -p z --lib
 
 # Run in dev mode (requires a file argument)
+# Note: file path is resolved relative to current directory before passing to binary
 dev file:
-    cd {{zed_root}} && cargo run -p z -- {{file}}
+    #!/usr/bin/env bash
+    cd {{zed_root}} && cargo run -p z -- "$(cd - > /dev/null && realpath "{{file}}")"
 
 # Build release
 build:

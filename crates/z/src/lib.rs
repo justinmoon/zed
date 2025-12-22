@@ -4,8 +4,8 @@ use std::{
 };
 
 use gpui::{
-    actions, div, prelude::*, App, Context, Entity, Focusable as _, KeyBinding, UpdateGlobal as _,
-    Window,
+    actions, div, prelude::*, App, Context, DismissEvent, Entity, Focusable as _, KeyBinding,
+    SharedString, UpdateGlobal as _, Window,
 };
 use language::LanguageRegistry;
 use node_runtime::NodeRuntime;
@@ -15,9 +15,14 @@ use theme::ActiveTheme as _;
 
 pub use assets::Assets;
 
+pub mod file_finder;
+pub mod leader_menu;
 pub mod test;
 
-actions!(z, [SaveFile, CloseWindow, OpenFileFinder]);
+use file_finder::FileFinder;
+use leader_menu::{LeaderMenu, LeaderMenuItem};
+
+actions!(z, [SaveFile, CloseWindow, OpenFileFinder, ToggleLeaderMenu]);
 
 pub fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
@@ -45,6 +50,9 @@ pub struct ZWindow {
     pub buffer: Entity<language::Buffer>,
     pub editor: Entity<editor::Editor>,
     pub languages: Arc<LanguageRegistry>,
+    pub working_dir: PathBuf,
+    leader_menu: Option<Entity<LeaderMenu>>,
+    file_finder: Option<Entity<FileFinder>>,
 }
 
 impl ZWindow {
@@ -84,12 +92,81 @@ impl ZWindow {
         });
         window.focus(&editor.focus_handle(cx), cx);
 
+        let working_dir = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+
         Self {
             path,
             buffer,
             editor,
             languages,
+            working_dir,
+            leader_menu: None,
+            file_finder: None,
         }
+    }
+
+    fn toggle_leader_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leader_menu.is_some() {
+            self.leader_menu = None;
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            let weak_self = cx.entity().downgrade();
+            let items = vec![LeaderMenuItem {
+                key: 'f',
+                label: SharedString::from("Find file"),
+                action: Box::new(move |window, cx| {
+                    if let Some(this) = weak_self.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.leader_menu = None;
+                            this.toggle_file_finder(window, cx);
+                        });
+                    }
+                }),
+            }];
+            let menu = cx.new(|cx| LeaderMenu::new(items, cx));
+            cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+                this.leader_menu = None;
+                cx.notify();
+            })
+            .detach();
+            window.focus(&menu.focus_handle(cx), cx);
+            self.leader_menu = Some(menu);
+        }
+        cx.notify();
+    }
+
+    fn toggle_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_finder.is_some() {
+            self.file_finder = None;
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            let working_dir = self.working_dir.clone();
+            let weak_self = cx.entity().downgrade();
+            let finder = cx.new(|cx| {
+                FileFinder::new(
+                    working_dir,
+                    move |path, window, cx| {
+                        if let Some(this) = weak_self.upgrade() {
+                            this.update(cx, |this, cx| {
+                                this.open_file(path, window, cx);
+                            });
+                        }
+                    },
+                    cx,
+                )
+            });
+            cx.subscribe(&finder, |this, _, _: &DismissEvent, cx| {
+                this.file_finder = None;
+                cx.notify();
+            })
+            .detach();
+            window.focus(&finder.focus_handle(cx), cx);
+            self.file_finder = Some(finder);
+        }
+        cx.notify();
     }
 
     pub fn open_file(&mut self, new_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,9 +212,10 @@ impl ZWindow {
 }
 
 impl Render for ZWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .relative()
             .child(self.editor.clone())
             .on_action({
                 let path = self.path.clone();
@@ -152,6 +230,14 @@ impl Render for ZWindow {
                 }
             })
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &ToggleLeaderMenu, window, cx| {
+                this.toggle_leader_menu(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFileFinder, window, cx| {
+                this.toggle_file_finder(window, cx);
+            }))
+            .when_some(self.leader_menu.clone(), |el, menu| el.child(menu))
+            .when_some(self.file_finder.clone(), |el, finder| el.child(finder))
     }
 }
 
@@ -203,4 +289,13 @@ pub fn load_keymaps(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-p", OpenFileFinder, None),
     ]);
+
+    cx.bind_keys(leader_menu::create_leader_menu_keybindings());
+    cx.bind_keys(file_finder::create_file_finder_keybindings());
+
+    cx.bind_keys([KeyBinding::new(
+        "space",
+        ToggleLeaderMenu,
+        Some("vim_mode == normal"),
+    )]);
 }

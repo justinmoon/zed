@@ -20586,13 +20586,9 @@ name = "z"
 version = "0.1.0"
 dependencies = [
  "assets",
- "client",
- "clock",
  "editor",
  "env_logger 0.11.8",
- "file_finder",
  "fs",
- "futures 0.3.31",
  "gpui",
  "language",
  "languages",
@@ -20601,14 +20597,12 @@ dependencies = [
  "parking_lot",
  "project",
  "release_channel",
- "rpc",
  "semver",
  "settings",
  "theme",
+ "ui",
  "vim",
  "vim_mode_setting",
- "workspace",
- "worktree",
  "zed_actions",
 ]
 

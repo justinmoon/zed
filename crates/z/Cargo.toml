@@ -18,6 +18,7 @@ language.workspace = true
 multi_buffer.workspace = true
 settings.workspace = true
 theme.workspace = true
+ui.workspace = true
 assets.workspace = true
 zed_actions.workspace = true
 vim.workspace = true
@@ -29,15 +30,7 @@ languages = { workspace = true, features = ["load-grammars"] }
 node_runtime.workspace = true
 fs.workspace = true
 
-# File finder
-file_finder.workspace = true
-project.workspace = true
-workspace.workspace = true
-worktree.workspace = true
-client.workspace = true
-clock.workspace = true
-rpc.workspace = true
-futures.workspace = true
+
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

@@ -33,6 +33,54 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_wasmtime_engine_initialization(cx: &mut TestAppContext) {
+        // This test attempts to reproduce the SIGILL crash that happens at runtime
+        // when opening a file with syntax highlighting (e.g., .rs files).
+        //
+        // The crash occurs in cranelift_codegen during wasmtime Engine initialization
+        // when tree-sitter tries to parse with WASM support enabled.
+        //
+        // Runtime crash trace:
+        //   syntax_map::parse_text -> WasmStore::new -> wasmtime_module_new
+        //   -> cranelift_codegen -> SIGILL
+        init_test(cx);
+        let languages = create_test_language_registry(cx);
+
+        let rust_code = "fn main() {}";
+
+        let window = cx.add_window({
+            let languages = languages.clone();
+            |window, cx| {
+                ZWindow::new(
+                    PathBuf::from("/tmp/test.rs"),
+                    rust_code.to_string(),
+                    languages,
+                    window,
+                    cx,
+                )
+            }
+        });
+
+        // Wait for language detection AND syntax parsing in background
+        // The crash at runtime happens during background parsing
+        cx.run_until_parked();
+
+        // Give more time for background tasks that might trigger WASM init
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |z_window, _window, cx| {
+                let buffer = z_window.buffer.read(cx);
+                let language = buffer.language();
+                assert!(language.is_some(), "Language should be detected");
+                let grammar = language.as_ref().and_then(|l| l.grammar());
+                assert!(grammar.is_some(), "Grammar should be loaded");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_buffer_creation(cx: &mut TestAppContext) {
         init_test(cx);
         let languages = create_test_language_registry(cx);
