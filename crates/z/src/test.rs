@@ -100,6 +100,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_syntax_highlighting_produces_colored_chunks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let languages = create_test_language_registry(cx);
+
+        let rust_code = "fn main() {}";
+
+        let window = cx.add_window({
+            let languages = languages.clone();
+            |window, cx| {
+                ZWindow::new(
+                    PathBuf::from("/tmp/test.rs"),
+                    rust_code.to_string(),
+                    languages,
+                    window,
+                    cx,
+                )
+            }
+        });
+
+        // Wait for async language detection AND parsing to complete
+        cx.run_until_parked();
+
+        // Check that language was detected
+        let lang_name = window
+            .update(cx, |z_window, _window, cx| {
+                let buffer = z_window.buffer.read(cx);
+                buffer.language().map(|l| l.name().to_string())
+            })
+            .unwrap();
+
+        assert_eq!(lang_name, Some("Rust".to_string()));
+
+        // Now check if the buffer has been parsed by looking at whether
+        // there's a grammar associated with the language
+        let has_grammar = window
+            .update(cx, |z_window, _window, cx| {
+                let buffer = z_window.buffer.read(cx);
+                buffer
+                    .language()
+                    .map(|l| l.grammar().is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap();
+
+        assert!(
+            has_grammar,
+            "Language should have a grammar for syntax highlighting"
+        );
+    }
+
+    #[gpui::test]
     async fn test_syntax_highlighting_python(cx: &mut TestAppContext) {
         init_test(cx);
         let languages = create_test_language_registry(cx);

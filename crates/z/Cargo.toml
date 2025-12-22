@@ -24,8 +24,8 @@ vim.workspace = true
 vim_mode_setting.workspace = true
 parking_lot.workspace = true
 
-# Syntax highlighting
-languages.workspace = true
+# Syntax highlighting (load-grammars enables tree-sitter parsers)
+languages = { workspace = true, features = ["load-grammars"] }
 node_runtime.workspace = true
 fs.workspace = true
 
