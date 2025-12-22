@@ -33,12 +33,10 @@ fs.workspace = true
 # LSP support
 lsp.workspace = true
 project.workspace = true
-futures.workspace = true
-text.workspace = true
-log.workspace = true
 anyhow.workspace = true
 clock.workspace = true
 collections.workspace = true
+serde_json.workspace = true
 
 
 
@@ -48,6 +46,7 @@ language = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
+lsp = { workspace = true, features = ["test-support"] }
 release_channel.workspace = true
 semver.workspace = true
 env_logger.workspace = true

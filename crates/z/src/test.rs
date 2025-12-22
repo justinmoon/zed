@@ -2,13 +2,14 @@
 mod tests {
     use std::{path::PathBuf, sync::Arc};
 
+    use editor::CompletionProvider;
     use gpui::{TestAppContext, UpdateGlobal as _};
     use language::LanguageRegistry;
     use node_runtime::NodeRuntime;
     use settings::{Settings as _, SettingsStore};
     use theme::ActiveTheme as _;
 
-    use crate::ZWindow;
+    use crate::{lsp::LspAdapter, ZWindow};
 
     fn init_test(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -405,5 +406,270 @@ greet("World");
                 }
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_lsp_adapter_creation_with_fake_server(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (server, fake_server) = lsp::FakeLanguageServer::new(
+            lsp::LanguageServerId(0),
+            lsp::LanguageServerBinary {
+                path: PathBuf::from("test-language-server"),
+                arguments: vec![],
+                env: None,
+            },
+            "test-server".to_string(),
+            lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        );
+
+        let init_params = cx.update(|cx| server.default_initialize_params(false, cx));
+        let configuration = Arc::new(lsp::DidChangeConfigurationParams {
+            settings: serde_json::json!({}),
+        });
+        let server = cx
+            .update(|cx| server.initialize(init_params, configuration, cx))
+            .await
+            .expect("server should initialize");
+
+        let adapter = LspAdapter::new(server, PathBuf::from("/tmp/test.rs"));
+        assert!(adapter.show_snippets(), "Adapter should support snippets");
+
+        fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+            |_params, _cx| async move {
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: "test_completion".to_string(),
+                        kind: Some(lsp::CompletionItemKind::FUNCTION),
+                        insert_text: Some("test_completion()".to_string()),
+                        ..Default::default()
+                    },
+                ])))
+            },
+        );
+
+        drop(fake_server);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_lsp_hover_with_fake_server(cx: &mut TestAppContext) {
+        use editor::SemanticsProvider;
+        use gpui::AppContext as _;
+
+        init_test(cx);
+
+        let (server, fake_server) = lsp::FakeLanguageServer::new(
+            lsp::LanguageServerId(0),
+            lsp::LanguageServerBinary {
+                path: PathBuf::from("test-language-server"),
+                arguments: vec![],
+                env: None,
+            },
+            "test-server".to_string(),
+            lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        );
+
+        let init_params = cx.update(|cx| server.default_initialize_params(false, cx));
+        let configuration = Arc::new(lsp::DidChangeConfigurationParams {
+            settings: serde_json::json!({}),
+        });
+        let server = cx
+            .update(|cx| server.initialize(init_params, configuration, cx))
+            .await
+            .expect("server should initialize");
+
+        let adapter = LspAdapter::new(server, PathBuf::from("/tmp/test.rs"));
+
+        fake_server.set_request_handler::<lsp::request::HoverRequest, _, _>(
+            |params, _cx| async move {
+                assert_eq!(params.text_document_position_params.position.line, 0);
+                assert_eq!(params.text_document_position_params.position.character, 3);
+
+                Ok(Some(lsp::Hover {
+                    contents: lsp::HoverContents::Markup(lsp::MarkupContent {
+                        kind: lsp::MarkupKind::Markdown,
+                        value: "**fn main**\nEntry point".to_string(),
+                    }),
+                    range: None,
+                }))
+            },
+        );
+
+        let buffer = cx.new(|cx| language::Buffer::local("fn main() {}", cx));
+
+        let hover_task = cx.update(|cx| {
+            let buffer_snapshot = buffer.read(cx);
+            let anchor = buffer_snapshot.anchor_before(3);
+            adapter.hover(&buffer, anchor, cx)
+        });
+
+        let hover_result = hover_task.unwrap().await;
+        assert!(hover_result.is_some(), "Should receive hover response");
+
+        let hovers = hover_result.unwrap();
+        assert_eq!(hovers.len(), 1);
+        assert_eq!(hovers[0].contents.len(), 1);
+        assert_eq!(hovers[0].contents[0].text, "**fn main**\nEntry point");
+
+        drop(fake_server);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_lsp_completion_with_text_edit(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        init_test(cx);
+
+        let received_request = Arc::new(AtomicBool::new(false));
+
+        let (server, fake_server) = lsp::FakeLanguageServer::new(
+            lsp::LanguageServerId(0),
+            lsp::LanguageServerBinary {
+                path: PathBuf::from("test-language-server"),
+                arguments: vec![],
+                env: None,
+            },
+            "test-server".to_string(),
+            lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions {
+                    trigger_characters: Some(vec![".".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        );
+
+        let init_params = cx.update(|cx| server.default_initialize_params(false, cx));
+        let configuration = Arc::new(lsp::DidChangeConfigurationParams {
+            settings: serde_json::json!({}),
+        });
+        let server = cx
+            .update(|cx| server.initialize(init_params, configuration, cx))
+            .await
+            .expect("server should initialize");
+
+        let _adapter = LspAdapter::new(server.clone(), PathBuf::from("/tmp/test.rs"));
+
+        let received_request_clone = received_request.clone();
+        fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+            move |params, _cx| {
+                received_request_clone.store(true, Ordering::SeqCst);
+                let pos = params.text_document_position.position;
+                async move {
+                    Ok(Some(lsp::CompletionResponse::Array(vec![
+                        lsp::CompletionItem {
+                            label: "println!".to_string(),
+                            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                                range: lsp::Range {
+                                    start: lsp::Position { line: pos.line, character: 0 },
+                                    end: pos,
+                                },
+                                new_text: "println!(\"hello\")".to_string(),
+                            })),
+                            ..Default::default()
+                        },
+                    ])))
+                }
+            },
+        );
+
+        let capabilities = server.capabilities();
+        assert!(
+            capabilities.completion_provider.is_some(),
+            "Server should advertise completion support"
+        );
+
+        let trigger_chars = capabilities
+            .completion_provider
+            .as_ref()
+            .and_then(|p| p.trigger_characters.as_ref());
+        assert!(
+            trigger_chars.is_some_and(|chars| chars.contains(&".".to_string())),
+            "Server should have '.' as a trigger character"
+        );
+
+        drop(fake_server);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_lsp_document_highlights(cx: &mut TestAppContext) {
+        use editor::SemanticsProvider;
+        use gpui::AppContext as _;
+
+        init_test(cx);
+
+        let (server, fake_server) = lsp::FakeLanguageServer::new(
+            lsp::LanguageServerId(0),
+            lsp::LanguageServerBinary {
+                path: PathBuf::from("test-language-server"),
+                arguments: vec![],
+                env: None,
+            },
+            "test-server".to_string(),
+            lsp::ServerCapabilities {
+                document_highlight_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        );
+
+        let init_params = cx.update(|cx| server.default_initialize_params(false, cx));
+        let configuration = Arc::new(lsp::DidChangeConfigurationParams {
+            settings: serde_json::json!({}),
+        });
+        let server = cx
+            .update(|cx| server.initialize(init_params, configuration, cx))
+            .await
+            .expect("server should initialize");
+
+        let adapter = LspAdapter::new(server, PathBuf::from("/tmp/test.rs"));
+
+        fake_server.set_request_handler::<lsp::request::DocumentHighlightRequest, _, _>(
+            |_params, _cx| async move {
+                Ok(Some(vec![
+                    lsp::DocumentHighlight {
+                        range: lsp::Range {
+                            start: lsp::Position { line: 0, character: 4 },
+                            end: lsp::Position { line: 0, character: 8 },
+                        },
+                        kind: Some(lsp::DocumentHighlightKind::WRITE),
+                    },
+                    lsp::DocumentHighlight {
+                        range: lsp::Range {
+                            start: lsp::Position { line: 1, character: 4 },
+                            end: lsp::Position { line: 1, character: 8 },
+                        },
+                        kind: Some(lsp::DocumentHighlightKind::READ),
+                    },
+                ]))
+            },
+        );
+
+        let buffer = cx.new(|cx| language::Buffer::local("let main = 1;\nlet main = main;", cx));
+
+        let highlights_task = cx.update(|cx| {
+            let buffer_snapshot = buffer.read(cx);
+            let anchor = buffer_snapshot.anchor_before(5);
+            adapter.document_highlights(&buffer, anchor, cx)
+        });
+
+        let highlights = highlights_task.unwrap().await.unwrap();
+        assert_eq!(highlights.len(), 2, "Should receive 2 highlights");
+
+        drop(fake_server);
+        cx.run_until_parked();
     }
 }

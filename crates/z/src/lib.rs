@@ -21,7 +21,7 @@ pub mod leader_menu;
 pub mod lsp;
 pub mod test;
 
-use lsp::{DirectLspClient, LspClient, LspClientAdapter};
+use crate::lsp::{detect_language_id, LspAdapter, LspRegistry};
 
 use file_finder::FileFinder;
 use leader_menu::{LeaderMenu, LeaderMenuItem};
@@ -57,8 +57,10 @@ pub struct ZWindow {
     pub working_dir: PathBuf,
     leader_menu: Option<Entity<LeaderMenu>>,
     file_finder: Option<Entity<FileFinder>>,
+    lsp_registry: LspRegistry,
+    current_language_id: String,
     #[allow(dead_code)]
-    lsp_client: Option<Arc<dyn LspClient>>,
+    buffer_subscription: Option<gpui::Subscription>,
 }
 
 impl ZWindow {
@@ -71,11 +73,9 @@ impl ZWindow {
     ) -> Self {
         let buffer = cx.new(|cx| language::Buffer::local(initial_text, cx));
 
-        // Set up language registry and detect language from file extension
         buffer.update(cx, |buffer, cx| {
             buffer.set_language_registry(languages.clone());
 
-            // Detect and set language based on file extension
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 let languages_clone = languages.clone();
                 let ext = ext.to_string();
@@ -103,24 +103,29 @@ impl ZWindow {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
-        let lsp_client: Option<Arc<dyn LspClient>> = if std::env::var("STOA_LSP_SOCKET").is_ok() {
-            None
-        } else {
-            Some(Arc::new(DirectLspClient::new(&working_dir, cx)))
-        };
+        let lsp_registry = LspRegistry::new();
+        let language_id = detect_language_id(&path);
 
-        if let Some(client) = &lsp_client {
-            let adapter = Rc::new(LspClientAdapter::new(client.clone(), path.clone()));
+        let buffer_subscription = cx.subscribe(&buffer, {
+            let path = path.clone();
+            let language_id = language_id.clone();
+            let lsp_registry = lsp_registry.clone();
+            move |_this, _buffer, event: &language::BufferEvent, cx| {
+                if matches!(event, language::BufferEvent::Edited) {
+                    lsp_registry.did_change(&path, &language_id, &_buffer, cx);
+                }
+            }
+        });
 
-            editor.update(cx, |editor, _| {
-                editor.set_completion_provider(Some(adapter.clone()));
-                editor.set_semantics_provider(Some(adapter));
-            });
-
-            let language_id = detect_language_id(&path);
-            let buffer_text = buffer.read(cx).text();
-            client.did_open(&path, &buffer_text, &language_id);
-        }
+        Self::start_lsp_server(
+            path.clone(),
+            language_id.clone(),
+            buffer.clone(),
+            editor.clone(),
+            lsp_registry.clone(),
+            window,
+            cx,
+        );
 
         Self {
             path,
@@ -130,8 +135,53 @@ impl ZWindow {
             working_dir,
             leader_menu: None,
             file_finder: None,
-            lsp_client,
+            lsp_registry,
+            current_language_id: language_id,
+            buffer_subscription: Some(buffer_subscription),
         }
+    }
+
+    fn start_lsp_server(
+        path: PathBuf,
+        language_id: String,
+        buffer: Entity<language::Buffer>,
+        editor: Entity<editor::Editor>,
+        lsp_registry: LspRegistry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = lsp_registry.get_or_start_server(&path, &language_id, cx);
+
+        cx.spawn_in(window, {
+            let path = path.clone();
+            let language_id = language_id.clone();
+            let lsp_registry = lsp_registry.clone();
+            async move |_this, cx| -> anyhow::Result<()> {
+                let server = match task.await {
+                    Ok(Some(server)) => server,
+                    Ok(None) => return Ok(()),
+                    Err(e) => {
+                        eprintln!("Failed to start LSP server for {}: {}", language_id, e);
+                        return Ok(());
+                    }
+                };
+
+                cx.update(|window, cx| {
+                    let adapter = Rc::new(LspAdapter::new(server.clone(), path.clone()));
+
+                    editor.update(cx, |editor, _| {
+                        editor.set_completion_provider(Some(adapter.clone()));
+                        editor.set_semantics_provider(Some(adapter));
+                    });
+
+                    lsp_registry.did_open(&path, &language_id, &buffer, cx);
+                    window.refresh();
+                })?;
+
+                Ok(())
+            }
+        })
+        .detach_and_log_err(cx);
     }
 
     fn toggle_leader_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,10 +246,12 @@ impl ZWindow {
     }
 
     pub fn open_file(&mut self, new_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.lsp_registry
+            .did_close(&self.path, &self.current_language_id);
+
         let text = read_file_or_empty(&new_path);
         self.path = new_path.clone();
 
-        // Create new buffer with the file contents
         let buffer = cx.new(|cx| language::Buffer::local(text, cx));
         buffer.update(cx, |buffer, cx| {
             buffer.set_language_registry(self.languages.clone());
@@ -220,10 +272,23 @@ impl ZWindow {
             }
         });
 
-        self.buffer = buffer.clone();
-        let multi_buffer = cx.new(|cx| multi_buffer::MultiBuffer::singleton(buffer, cx));
+        let language_id = detect_language_id(&new_path);
+        self.current_language_id = language_id.clone();
 
-        // Update editor with new buffer
+        self.buffer_subscription = Some(cx.subscribe(&buffer, {
+            let path = new_path.clone();
+            let language_id = language_id.clone();
+            let lsp_registry = self.lsp_registry.clone();
+            move |_this, _buffer, event: &language::BufferEvent, cx| {
+                if matches!(event, language::BufferEvent::Edited) {
+                    lsp_registry.did_change(&path, &language_id, &_buffer, cx);
+                }
+            }
+        }));
+
+        self.buffer = buffer.clone();
+        let multi_buffer = cx.new(|cx| multi_buffer::MultiBuffer::singleton(buffer.clone(), cx));
+
         self.editor.update(cx, |editor, _cx| {
             editor.set_read_only(false);
         });
@@ -231,9 +296,31 @@ impl ZWindow {
         let new_editor = cx.new(|cx| {
             editor::Editor::new(editor::EditorMode::full(), multi_buffer, None, window, cx)
         });
-        self.editor = new_editor;
+        self.editor = new_editor.clone();
         window.focus(&self.editor.focus_handle(cx), cx);
+
+        Self::start_lsp_server(
+            new_path,
+            language_id,
+            buffer,
+            new_editor,
+            self.lsp_registry.clone(),
+            window,
+            cx,
+        );
+
         cx.notify();
+    }
+
+    fn save_file(&self, cx: &App) {
+        let text = self.buffer.read(cx).text_snapshot().as_rope().to_string();
+        if let Err(err) = std::fs::write(&self.path, text) {
+            eprintln!("save failed ({}): {err}", self.path.display());
+        } else {
+            eprintln!("saved {}", self.path.display());
+            self.lsp_registry
+                .did_save(&self.path, &self.current_language_id);
+        }
     }
 }
 
@@ -243,18 +330,9 @@ impl Render for ZWindow {
             .size_full()
             .relative()
             .child(self.editor.clone())
-            .on_action({
-                let path = self.path.clone();
-                let buffer = self.buffer.clone();
-                move |_: &SaveFile, _window, cx| {
-                    let text = buffer.read(cx).text_snapshot().as_rope().to_string();
-                    if let Err(err) = std::fs::write(&path, text) {
-                        eprintln!("save failed ({}): {err}", path.display());
-                    } else {
-                        eprintln!("saved {}", path.display());
-                    }
-                }
-            })
+            .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
+                this.save_file(cx);
+            }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|this, _: &ToggleLeaderMenu, window, cx| {
                 this.toggle_leader_menu(window, cx);
@@ -271,7 +349,6 @@ pub fn read_file_or_empty(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Initialize the z app with all necessary subsystems
 pub fn init(cx: &mut App) {
     settings::init(cx);
     theme::init(theme::LoadThemes::JustBase, cx);
@@ -280,7 +357,6 @@ pub fn init(cx: &mut App) {
     vim::init(cx);
 }
 
-/// Create and initialize a language registry with all supported languages
 pub fn create_language_registry(cx: &mut App) -> Arc<LanguageRegistry> {
     let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
     let fs = Arc::new(fs::RealFs::new(None, cx.background_executor().clone()));
@@ -290,14 +366,12 @@ pub fn create_language_registry(cx: &mut App) -> Arc<LanguageRegistry> {
     languages
 }
 
-/// Enable vim mode via settings
 pub fn enable_vim_mode(cx: &mut App) {
     SettingsStore::update_global(cx, |store, cx| {
         store.set_user_settings(r#"{"vim_mode": true}"#, cx).ok();
     });
 }
 
-/// Load default and vim keymaps
 pub fn load_keymaps(cx: &mut App) {
     if let Ok(keybindings) =
         KeymapFile::load_asset_allow_partial_failure(settings::DEFAULT_KEYMAP_PATH, cx)
@@ -324,23 +398,4 @@ pub fn load_keymaps(cx: &mut App) {
         ToggleLeaderMenu,
         Some("vim_mode == normal"),
     )]);
-}
-
-fn detect_language_id(path: &Path) -> String {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| match ext {
-            "rs" => "rust",
-            "ts" => "typescript",
-            "tsx" => "typescriptreact",
-            "js" => "javascript",
-            "jsx" => "javascriptreact",
-            "py" => "python",
-            "go" => "go",
-            "c" | "h" => "c",
-            "cpp" | "cc" | "cxx" | "hpp" => "cpp",
-            _ => "plaintext",
-        })
-        .unwrap_or("plaintext")
-        .to_string()
 }
