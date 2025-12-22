@@ -23,3 +23,28 @@ zed_actions.workspace = true
 vim.workspace = true
 vim_mode_setting.workspace = true
 parking_lot.workspace = true
+
+# Syntax highlighting
+languages.workspace = true
+node_runtime.workspace = true
+fs.workspace = true
+
+# File finder
+file_finder.workspace = true
+project.workspace = true
+workspace.workspace = true
+worktree.workspace = true
+client.workspace = true
+clock.workspace = true
+rpc.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+language = { workspace = true, features = ["test-support"] }
+editor = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+settings = { workspace = true, features = ["test-support"] }
+release_channel.workspace = true
+semver.workspace = true
+env_logger.workspace = true
