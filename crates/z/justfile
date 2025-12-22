@@ -1,0 +1,26 @@
+# z - standalone minimal editor
+# Run from crates/z or use `just -f crates/z/justfile` from zed root
+
+set shell := ["bash", "-c"]
+
+zed_root := `cd ../.. && pwd`
+
+# Run tests
+test:
+    cd {{zed_root}} && cargo test -p z --lib
+
+# Run in dev mode (requires a file argument)
+dev file:
+    cd {{zed_root}} && cargo run -p z -- {{file}}
+
+# Build release
+build:
+    cd {{zed_root}} && cargo build -p z --release
+
+# Build dev
+build-dev:
+    cd {{zed_root}} && cargo build -p z
+
+# Run with a scratch file
+scratch:
+    cd {{zed_root}} && cargo run -p z -- /tmp/scratch.txt
