@@ -1,11 +1,35 @@
 use std::path::{Path, PathBuf};
 
+use assets::Assets;
 use gpui::{
     actions, div, prelude::*, px, size, App, Application, Bounds, Context, Focusable as _,
-    KeyBinding, Window, WindowBounds, WindowOptions,
+    KeyBinding, UpdateGlobal as _, Window, WindowBounds, WindowOptions,
 };
+use parking_lot::Mutex;
+use settings::{KeymapFile, SettingsStore};
 
 actions!(z, [SaveFile, CloseWindow]);
+
+fn load_embedded_fonts(cx: &App) {
+    let asset_source = cx.asset_source();
+    let font_paths = asset_source.list("fonts").unwrap();
+    let embedded_fonts = Mutex::new(Vec::new());
+    let executor = cx.background_executor();
+    executor.block(executor.scoped(|scope| {
+        for font_path in &font_paths {
+            if !font_path.ends_with(".ttf") {
+                continue;
+            }
+            scope.spawn(async {
+                let font_bytes = asset_source.load(font_path).unwrap().unwrap();
+                embedded_fonts.lock().push(font_bytes);
+            });
+        }
+    }));
+    cx.text_system()
+        .add_fonts(embedded_fonts.into_inner())
+        .unwrap();
+}
 
 struct ZWindow {
     path: PathBuf,
@@ -49,9 +73,32 @@ fn main() {
 
     let initial_text = read_file_or_empty(&path);
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        load_embedded_fonts(cx);
         settings::init(cx);
         theme::init(theme::LoadThemes::JustBase, cx);
+
+        // Enable vim mode
+        SettingsStore::update_global(cx, |store, cx| {
+            store.set_user_settings(r#"{"vim_mode": true}"#, cx).ok();
+        });
+
+        // Initialize editor actions and vim
+        zed_actions::init();
+        editor::init(cx);
+        vim::init(cx);
+
+        // Load default macOS keymap + vim keymap (allow partial failures for missing actions)
+        if let Ok(keybindings) =
+            KeymapFile::load_asset_allow_partial_failure(settings::DEFAULT_KEYMAP_PATH, cx)
+        {
+            cx.bind_keys(keybindings);
+        }
+        if let Ok(vim_keybindings) =
+            KeymapFile::load_asset_allow_partial_failure(settings::VIM_KEYMAP_PATH, cx)
+        {
+            cx.bind_keys(vim_keybindings);
+        }
 
         cx.bind_keys([
             KeyBinding::new("cmd-s", SaveFile, None),

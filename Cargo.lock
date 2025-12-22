@@ -20585,12 +20585,17 @@ dependencies = [
 name = "z"
 version = "0.1.0"
 dependencies = [
+ "assets",
  "editor",
  "gpui",
  "language",
  "multi_buffer",
+ "parking_lot",
  "settings",
  "theme",
+ "vim",
+ "vim_mode_setting",
+ "zed_actions",
 ]
 
 [[package]]
