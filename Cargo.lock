@@ -20604,6 +20604,7 @@ dependencies = [
  "semver",
  "serde_json",
  "settings",
+ "text",
  "theme",
  "ui",
  "vim",

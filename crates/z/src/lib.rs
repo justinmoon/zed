@@ -1,6 +1,5 @@
 use std::{
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
 };
 
@@ -19,14 +18,25 @@ pub use assets::Assets;
 pub mod file_finder;
 pub mod leader_menu;
 pub mod lsp;
+pub mod symbol_finder;
 pub mod test;
 
 use crate::lsp::{detect_language_id, LspAdapter, LspRegistry};
+use crate::symbol_finder::SymbolFinder;
 
 use file_finder::FileFinder;
 use leader_menu::{LeaderMenu, LeaderMenuItem};
 
-actions!(z, [SaveFile, CloseWindow, OpenFileFinder, ToggleLeaderMenu]);
+actions!(
+    z,
+    [
+        SaveFile,
+        CloseWindow,
+        OpenFileFinder,
+        ToggleLeaderMenu,
+        OpenSymbolFinder
+    ]
+);
 
 pub fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
@@ -57,7 +67,9 @@ pub struct ZWindow {
     pub working_dir: PathBuf,
     leader_menu: Option<Entity<LeaderMenu>>,
     file_finder: Option<Entity<FileFinder>>,
+    symbol_finder: Option<Entity<SymbolFinder>>,
     lsp_registry: LspRegistry,
+    lsp_adapter: Option<std::rc::Rc<LspAdapter>>,
     current_language_id: String,
     #[allow(dead_code)]
     buffer_subscription: Option<gpui::Subscription>,
@@ -93,8 +105,24 @@ impl ZWindow {
         });
 
         let multi_buffer = cx.new(|cx| multi_buffer::MultiBuffer::singleton(buffer.clone(), cx));
+        let weak_self = cx.entity().downgrade();
         let editor = cx.new(|cx| {
-            editor::Editor::new(editor::EditorMode::full(), multi_buffer, None, window, cx)
+            let mut editor =
+                editor::Editor::new(editor::EditorMode::full(), multi_buffer, None, window, cx);
+            // Set up callback for cross-file navigation (since we don't have a Workspace)
+            editor.set_navigate_to_buffer_callback(move |target_buffer, range, window, cx| {
+                // Look up the source file path for this cross-file buffer
+                let buffer_id = target_buffer.read(cx).remote_id();
+                if let Some(path) = lsp::take_cross_file_buffer_path(buffer_id)
+                    && let Some(this) = weak_self.upgrade()
+                {
+                    let range = range.clone();
+                    this.update(cx, |this, cx| {
+                        this.open_file_at_point(path, range.start, window, cx);
+                    });
+                }
+            });
+            editor
         });
         window.focus(&editor.focus_handle(cx), cx);
 
@@ -135,7 +163,9 @@ impl ZWindow {
             working_dir,
             leader_menu: None,
             file_finder: None,
+            symbol_finder: None,
             lsp_registry,
+            lsp_adapter: None,
             current_language_id: language_id,
             buffer_subscription: Some(buffer_subscription),
         }
@@ -156,7 +186,7 @@ impl ZWindow {
             let path = path.clone();
             let language_id = language_id.clone();
             let lsp_registry = lsp_registry.clone();
-            async move |_this, cx| -> anyhow::Result<()> {
+            async move |this, cx| -> anyhow::Result<()> {
                 let server = match task.await {
                     Ok(Some(server)) => server,
                     Ok(None) => return Ok(()),
@@ -167,7 +197,11 @@ impl ZWindow {
                 };
 
                 cx.update(|window, cx| {
-                    let adapter = Rc::new(LspAdapter::new(server.clone(), path.clone()));
+                    let adapter = std::rc::Rc::new(LspAdapter::new(server.clone(), path.clone()));
+
+                    let _ = this.update(cx, |this, _| {
+                        this.lsp_adapter = Some(adapter.clone());
+                    });
 
                     editor.update(cx, |editor, _| {
                         editor.set_completion_provider(Some(adapter.clone()));
@@ -245,9 +279,47 @@ impl ZWindow {
         cx.notify();
     }
 
+    fn toggle_symbol_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.symbol_finder.is_some() {
+            self.symbol_finder = None;
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            let lsp_registry = self.lsp_registry.clone();
+            let file_path = self.path.clone();
+            let language_id = self.current_language_id.clone();
+            let weak_self = cx.entity().downgrade();
+            let finder = cx.new(|cx| {
+                SymbolFinder::new(
+                    lsp_registry,
+                    file_path,
+                    language_id,
+                    move |symbol, window, cx| {
+                        if let Some(this) = weak_self.upgrade() {
+                            this.update(cx, |this, cx| {
+                                if let Ok(path) = symbol.location.uri.to_file_path() {
+                                    this.open_file(path, window, cx);
+                                }
+                            });
+                        }
+                    },
+                    cx,
+                )
+            });
+            cx.subscribe(&finder, |this, _, _: &DismissEvent, cx| {
+                this.symbol_finder = None;
+                cx.notify();
+            })
+            .detach();
+            window.focus(&finder.focus_handle(cx), cx);
+            self.symbol_finder = Some(finder);
+        }
+        cx.notify();
+    }
+
     pub fn open_file(&mut self, new_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.lsp_registry
             .did_close(&self.path, &self.current_language_id);
+        self.lsp_adapter = None;
 
         let text = read_file_or_empty(&new_path);
         self.path = new_path.clone();
@@ -293,8 +365,23 @@ impl ZWindow {
             editor.set_read_only(false);
         });
 
+        let weak_self = cx.entity().downgrade();
         let new_editor = cx.new(|cx| {
-            editor::Editor::new(editor::EditorMode::full(), multi_buffer, None, window, cx)
+            let mut editor =
+                editor::Editor::new(editor::EditorMode::full(), multi_buffer, None, window, cx);
+            // Set up callback for cross-file navigation (since we don't have a Workspace)
+            editor.set_navigate_to_buffer_callback(move |target_buffer, range, window, cx| {
+                let buffer_id = target_buffer.read(cx).remote_id();
+                if let Some(path) = lsp::take_cross_file_buffer_path(buffer_id)
+                    && let Some(this) = weak_self.upgrade()
+                {
+                    let range = range.clone();
+                    this.update(cx, |this, cx| {
+                        this.open_file_at_point(path, range.start, window, cx);
+                    });
+                }
+            });
+            editor
         });
         self.editor = new_editor.clone();
         window.focus(&self.editor.focus_handle(cx), cx);
@@ -310,6 +397,29 @@ impl ZWindow {
         );
 
         cx.notify();
+    }
+
+    /// Opens a file and navigates to a specific point.
+    fn open_file_at_point(
+        &mut self,
+        path: PathBuf,
+        point: language::Point,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(path, window, cx);
+        // Navigate to the target point after opening
+        self.editor.update(cx, |editor, cx| {
+            let offset = editor.buffer().read(cx).read(cx).point_to_offset(point);
+            editor.change_selections(
+                editor::SelectionEffects::default(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([offset..offset]);
+                },
+            );
+        });
     }
 
     fn save_file(&self, cx: &App) {
@@ -333,15 +443,23 @@ impl Render for ZWindow {
             .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
                 this.save_file(cx);
             }))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseWindow, window, _cx| {
+                this.lsp_registry
+                    .did_close(&this.path, &this.current_language_id);
+                window.remove_window();
+            }))
             .on_action(cx.listener(|this, _: &ToggleLeaderMenu, window, cx| {
                 this.toggle_leader_menu(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenFileFinder, window, cx| {
                 this.toggle_file_finder(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSymbolFinder, window, cx| {
+                this.toggle_symbol_finder(window, cx);
+            }))
             .when_some(self.leader_menu.clone(), |el, menu| el.child(menu))
             .when_some(self.file_finder.clone(), |el, finder| el.child(finder))
+            .when_some(self.symbol_finder.clone(), |el, finder| el.child(finder))
     }
 }
 
@@ -388,10 +506,12 @@ pub fn load_keymaps(cx: &mut App) {
         KeyBinding::new("cmd-s", SaveFile, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-p", OpenFileFinder, None),
+        KeyBinding::new("cmd-shift-o", OpenSymbolFinder, None),
     ]);
 
     cx.bind_keys(leader_menu::create_leader_menu_keybindings());
     cx.bind_keys(file_finder::create_file_finder_keybindings());
+    cx.bind_keys(symbol_finder::create_symbol_finder_keybindings());
 
     cx.bind_keys([KeyBinding::new(
         "space",

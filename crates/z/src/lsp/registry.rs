@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui::{App, Entity, Task};
-use language::Buffer;
+use gpui::{App, AppContext as _, Entity, Task, WeakEntity};
+use language::{Buffer, Diagnostic, DiagnosticEntry, DiagnosticSet, PointUtf16};
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
 use parking_lot::Mutex;
 
@@ -18,6 +18,20 @@ struct ServerKey {
 struct ActiveServer {
     server: Arc<LanguageServer>,
     open_documents: HashMap<lsp::Uri, i32>,
+    open_buffers: HashMap<lsp::Uri, WeakEntity<Buffer>>,
+    sync_kind: lsp::TextDocumentSyncKind,
+}
+
+fn get_sync_kind(server: &LanguageServer) -> lsp::TextDocumentSyncKind {
+    server
+        .capabilities()
+        .text_document_sync
+        .as_ref()
+        .and_then(|sync| match sync {
+            lsp::TextDocumentSyncCapability::Kind(kind) => Some(*kind),
+            lsp::TextDocumentSyncCapability::Options(opts) => opts.change,
+        })
+        .unwrap_or(lsp::TextDocumentSyncKind::FULL)
 }
 
 pub struct LspRegistry {
@@ -114,6 +128,9 @@ impl LspRegistry {
                 .update(|cx| server.initialize(init_params, configuration, cx))?
                 .await?;
 
+            let server_id = initialized.server_id();
+            let sync_kind = get_sync_kind(&initialized);
+
             {
                 let mut servers_lock = servers.lock();
                 servers_lock.insert(
@@ -121,9 +138,20 @@ impl LspRegistry {
                     ActiveServer {
                         server: initialized.clone(),
                         open_documents: HashMap::new(),
+                        open_buffers: HashMap::new(),
+                        sync_kind,
                     },
                 );
             }
+
+            initialized
+                .on_notification::<lsp::notification::PublishDiagnostics, _>({
+                    let servers = servers.clone();
+                    move |params, cx| {
+                        apply_diagnostics_to_buffer(&servers, server_id, params, cx);
+                    }
+                })
+                .detach();
 
             Ok(Some(initialized))
         })
@@ -161,9 +189,12 @@ impl LspRegistry {
         if let Some(active) = servers.get_mut(&key) {
             let version = active.open_documents.get(&uri).copied().unwrap_or(0) + 1;
             active.open_documents.insert(uri.clone(), version);
+            active.open_buffers.insert(uri.clone(), buffer.downgrade());
 
             let text = buffer.read(cx).text();
-            active.server.register_buffer(uri, language_id.to_string(), version, text);
+            active
+                .server
+                .register_buffer(uri, language_id.to_string(), version, text);
         }
     }
 
@@ -186,6 +217,10 @@ impl LspRegistry {
 
         let mut servers = self.servers.lock();
         if let Some(active) = servers.get_mut(&key) {
+            if active.sync_kind == lsp::TextDocumentSyncKind::NONE {
+                return;
+            }
+
             let version = active.open_documents.get(&uri).copied().unwrap_or(0) + 1;
             active.open_documents.insert(uri.clone(), version);
 
@@ -224,6 +259,7 @@ impl LspRegistry {
         let mut servers = self.servers.lock();
         if let Some(active) = servers.get_mut(&key) {
             active.open_documents.remove(&uri);
+            active.open_buffers.remove(&uri);
             active.server.unregister_buffer(uri);
         }
     }
@@ -255,6 +291,116 @@ impl LspRegistry {
     pub fn shutdown_all(&self) {
         let mut servers = self.servers.lock();
         servers.clear();
+    }
+
+    #[allow(deprecated)]
+    pub fn workspace_symbols(
+        &self,
+        query: &str,
+        file_path: &Path,
+        language_id: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<lsp::SymbolInformation>>> {
+        let server = self.get_server(file_path, language_id).filter(|server| {
+            server
+                .capabilities()
+                .workspace_symbol_provider
+                .is_some()
+        });
+
+        let Some(server) = server else {
+            return Task::ready(Ok(vec![]));
+        };
+
+        let query = query.to_string();
+        cx.background_spawn(async move {
+            let params = lsp::WorkspaceSymbolParams {
+                query,
+                ..Default::default()
+            };
+
+            let response = server
+                .request::<lsp::request::WorkspaceSymbolRequest>(params)
+                .await
+                .into_response()?;
+
+            let symbols = match response {
+                Some(lsp::WorkspaceSymbolResponse::Flat(symbols)) => symbols,
+                Some(lsp::WorkspaceSymbolResponse::Nested(symbols)) => symbols
+                    .into_iter()
+                    .filter_map(|s| match s {
+                        lsp::WorkspaceSymbol {
+                            name,
+                            kind,
+                            location: lsp::OneOf::Left(location),
+                            ..
+                        } => Some(lsp::SymbolInformation {
+                            name,
+                            kind,
+                            location,
+                            deprecated: None,
+                            tags: None,
+                            container_name: None,
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+                None => vec![],
+            };
+
+            Ok(symbols)
+        })
+    }
+
+}
+
+fn apply_diagnostics_to_buffer<C: gpui::AppContext>(
+    servers: &Arc<Mutex<HashMap<ServerKey, ActiveServer>>>,
+    server_id: LanguageServerId,
+    params: lsp::PublishDiagnosticsParams,
+    cx: &mut C,
+) {
+    let servers = servers.lock();
+    for active in servers.values() {
+        if let Some(buffer) = active.open_buffers.get(&params.uri).and_then(|w| w.upgrade()) {
+            buffer.update(cx, |buffer, cx| {
+                let mut group_id = 0;
+                let entries: Vec<DiagnosticEntry<PointUtf16>> = params
+                    .diagnostics
+                    .iter()
+                    .map(|d| {
+                        let current_group_id = group_id;
+                        group_id += 1;
+
+                        let start = buffer.clip_point_utf16(
+                            language::point_from_lsp(d.range.start),
+                            text::Bias::Left,
+                        );
+                        let end = buffer.clip_point_utf16(
+                            language::point_from_lsp(d.range.end),
+                            text::Bias::Right,
+                        );
+
+                        DiagnosticEntry {
+                            range: start..end,
+                            diagnostic: Diagnostic {
+                                source: d.source.clone(),
+                                code: d.code.clone(),
+                                severity: d.severity.unwrap_or(lsp::DiagnosticSeverity::ERROR),
+                                message: d.message.clone(),
+                                group_id: current_group_id,
+                                is_primary: true,
+                                ..Default::default()
+                            },
+                        }
+                    })
+                    .collect();
+
+                let diagnostic_set = DiagnosticSet::new(entries, buffer);
+                buffer.update_diagnostics(server_id, diagnostic_set, cx);
+            });
+            break;
+        }
     }
 }
 

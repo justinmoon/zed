@@ -1115,6 +1115,12 @@ pub struct Editor {
     pub collapse_matches: bool,
     autoindent_mode: Option<AutoindentMode>,
     workspace: Option<(WeakEntity<Workspace>, Option<WorkspaceId>)>,
+    /// Callback for cross-file navigation when no workspace is available.
+    /// Called with the target buffer and the range (as Points) to navigate to.
+    /// Used by minimal editor embeddings (like z) that don't use a full Workspace.
+    #[allow(clippy::type_complexity)]
+    navigate_to_buffer_callback:
+        Option<Rc<dyn Fn(Entity<Buffer>, Range<Point>, &mut Window, &mut App)>>,
     input_enabled: bool,
     use_modal_editing: bool,
     read_only: bool,
@@ -2279,6 +2285,7 @@ impl Editor {
             autoindent_mode: Some(AutoindentMode::EachLine),
             collapse_matches: false,
             workspace: None,
+            navigate_to_buffer_callback: None,
             input_enabled: !is_minimap,
             use_modal_editing: full_mode,
             read_only: is_minimap,
@@ -3025,6 +3032,16 @@ impl Editor {
 
     pub fn set_semantics_provider(&mut self, provider: Option<Rc<dyn SemanticsProvider>>) {
         self.semantics_provider = provider;
+    }
+
+    /// Sets a callback for cross-file navigation when no workspace is available.
+    /// This is used by minimal editor embeddings (like z) that don't use a full Workspace.
+    /// The callback receives the target buffer and the range (as Points) to navigate to.
+    pub fn set_navigate_to_buffer_callback(
+        &mut self,
+        callback: impl Fn(Entity<Buffer>, Range<Point>, &mut Window, &mut App) + 'static,
+    ) {
+        self.navigate_to_buffer_callback = Some(Rc::new(callback));
     }
 
     pub fn set_edit_prediction_provider<T>(
@@ -17419,10 +17436,7 @@ impl Editor {
                         && Some(&target_buffer) == editor.buffer.read(cx).as_singleton().as_ref()
                     {
                         editor.go_to_singleton_buffer_range(range, window, cx);
-                    } else {
-                        let Some(workspace) = workspace else {
-                            return Navigated::No;
-                        };
+                    } else if let Some(workspace) = workspace {
                         let pane = workspace.read(cx).active_pane().clone();
                         window.defer(cx, move |window, cx| {
                             let target_editor: Entity<Self> =
@@ -17458,6 +17472,12 @@ impl Editor {
                                 pane.update(cx, |pane, _| pane.enable_history());
                             });
                         });
+                    } else if let Some(callback) = editor.navigate_to_buffer_callback.clone() {
+                        // No workspace available, but we have a callback for cross-file navigation.
+                        // This is used by minimal editor embeddings (like z).
+                        callback(target_buffer, range, window, cx);
+                    } else {
+                        return Navigated::No;
                     }
                     Navigated::Yes
                 })
