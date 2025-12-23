@@ -18,10 +18,14 @@ pub use assets::Assets;
 pub mod file_finder;
 pub mod leader_menu;
 pub mod lsp;
+pub mod lsp_info;
+pub mod lsp_status;
 pub mod symbol_finder;
 pub mod test;
 
 use crate::lsp::{detect_language_id, LspAdapter, LspRegistry};
+use crate::lsp_info::LspInfo;
+use crate::lsp_status::{LspStatus, MessageLevel};
 use crate::symbol_finder::SymbolFinder;
 
 use file_finder::FileFinder;
@@ -34,9 +38,75 @@ actions!(
         CloseWindow,
         OpenFileFinder,
         ToggleLeaderMenu,
-        OpenSymbolFinder
+        OpenSymbolFinder,
+        OpenLspInfo,
+        GoBack,
+        GoForward
     ]
 );
+
+#[derive(Clone, Debug)]
+struct NavEntry {
+    path: PathBuf,
+    position: language::Point,
+}
+
+struct NavHistory {
+    entries: Vec<NavEntry>,
+    current_index: Option<usize>,
+}
+
+impl NavHistory {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            current_index: None,
+        }
+    }
+
+    fn push(&mut self, path: PathBuf, position: language::Point) {
+        let entry = NavEntry { path, position };
+
+        if let Some(index) = self.current_index {
+            self.entries.truncate(index + 1);
+        }
+
+        if let Some(last) = self.entries.last()
+            && last.path == entry.path
+        {
+            let row_diff = (last.position.row as i32 - position.row as i32).abs();
+            if row_diff < 5 {
+                return;
+            }
+        }
+
+        self.entries.push(entry);
+        if self.entries.len() > 100 {
+            self.entries.remove(0);
+        }
+        self.current_index = Some(self.entries.len() - 1);
+    }
+
+    fn go_back(&mut self) -> Option<NavEntry> {
+        let index = self.current_index?;
+        if index > 0 {
+            self.current_index = Some(index - 1);
+            Some(self.entries[index - 1].clone())
+        } else {
+            None
+        }
+    }
+
+    fn go_forward(&mut self) -> Option<NavEntry> {
+        let index = self.current_index?;
+        if index + 1 < self.entries.len() {
+            self.current_index = Some(index + 1);
+            Some(self.entries[index + 1].clone())
+        } else {
+            None
+        }
+    }
+}
 
 pub fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
@@ -68,9 +138,13 @@ pub struct ZWindow {
     leader_menu: Option<Entity<LeaderMenu>>,
     file_finder: Option<Entity<FileFinder>>,
     symbol_finder: Option<Entity<SymbolFinder>>,
+    lsp_info: Option<Entity<LspInfo>>,
     lsp_registry: LspRegistry,
     lsp_adapter: Option<std::rc::Rc<LspAdapter>>,
     current_language_id: String,
+    pub lsp_status: LspStatus,
+    nav_history: NavHistory,
+    nav_in_progress: bool,
     #[allow(dead_code)]
     buffer_subscription: Option<gpui::Subscription>,
 }
@@ -116,10 +190,14 @@ impl ZWindow {
                 if let Some(path) = lsp::take_cross_file_buffer_path(buffer_id)
                     && let Some(this) = weak_self.upgrade()
                 {
-                    let range = range.clone();
-                    this.update(cx, |this, cx| {
-                        this.open_file_at_point(path, range.start, window, cx);
+                    let range_start = range.start;
+                    window.defer(cx, move |window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.open_file_at_point(path, range_start, window, cx);
+                        });
                     });
+                } else if std::env::var_os("Z_DEBUG_GD").is_some() {
+                    eprintln!("[gd] no path registered for cross-file buffer {buffer_id}");
                 }
             });
             editor
@@ -133,6 +211,74 @@ impl ZWindow {
 
         let lsp_registry = LspRegistry::new();
         let language_id = detect_language_id(&path);
+        let window_handle = window.window_handle();
+        let weak_self = cx.entity().downgrade();
+        lsp_registry.set_progress_callback(Some(Box::new({
+            let weak_self = weak_self.clone();
+            move |server_id, token, progress, cx| {
+                let Some(this) = weak_self.upgrade() else {
+                    return;
+                };
+
+                let progress_token = lsp_status::ProgressToken { server_id, token };
+
+                window_handle
+                    .update(cx, |_, _window, cx| {
+                        this.update(cx, |this, cx| {
+                            match progress {
+                                ::lsp::WorkDoneProgress::Begin(report) => {
+                                    this.lsp_status.begin_progress(
+                                        progress_token,
+                                        report.title.clone(),
+                                        report.message.clone(),
+                                        report.percentage,
+                                    );
+                                }
+                                ::lsp::WorkDoneProgress::Report(report) => {
+                                    this.lsp_status.report_progress(
+                                        &progress_token,
+                                        report.message.clone(),
+                                        report.percentage,
+                                    );
+                                }
+                                ::lsp::WorkDoneProgress::End(report) => {
+                                    this.lsp_status.end_progress(
+                                        &progress_token,
+                                        report.message.clone(),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .ok();
+            }
+        })));
+
+        lsp_registry.set_message_callback(Some(Box::new({
+            let weak_self = weak_self.clone();
+            move |_server_id, msg_type, message, cx| {
+                let Some(this) = weak_self.upgrade() else {
+                    return;
+                };
+
+                let level = match msg_type {
+                    ::lsp::MessageType::ERROR => MessageLevel::Error,
+                    ::lsp::MessageType::WARNING => MessageLevel::Warning,
+                    ::lsp::MessageType::INFO => MessageLevel::Info,
+                    _ => MessageLevel::Log,
+                };
+
+                window_handle
+                    .update(cx, |_, _window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.lsp_status.add_message(level, message);
+                            cx.notify();
+                        });
+                    })
+                    .ok();
+            }
+        })));
 
         let buffer_subscription = cx.subscribe(&buffer, {
             let path = path.clone();
@@ -164,9 +310,13 @@ impl ZWindow {
             leader_menu: None,
             file_finder: None,
             symbol_finder: None,
+            lsp_info: None,
             lsp_registry,
             lsp_adapter: None,
             current_language_id: language_id,
+            lsp_status: LspStatus::new(),
+            nav_history: NavHistory::new(),
+            nav_in_progress: false,
             buffer_subscription: Some(buffer_subscription),
         }
     }
@@ -224,18 +374,33 @@ impl ZWindow {
             window.focus(&self.editor.focus_handle(cx), cx);
         } else {
             let weak_self = cx.entity().downgrade();
-            let items = vec![LeaderMenuItem {
-                key: 'f',
-                label: SharedString::from("Find file"),
-                action: Box::new(move |window, cx| {
-                    if let Some(this) = weak_self.upgrade() {
-                        this.update(cx, |this, cx| {
-                            this.leader_menu = None;
-                            this.toggle_file_finder(window, cx);
-                        });
-                    }
-                }),
-            }];
+            let weak_self2 = weak_self.clone();
+            let items = vec![
+                LeaderMenuItem {
+                    key: 'f',
+                    label: SharedString::from("Find file"),
+                    action: Box::new(move |window, cx| {
+                        if let Some(this) = weak_self.upgrade() {
+                            this.update(cx, |this, cx| {
+                                this.leader_menu = None;
+                                this.toggle_file_finder(window, cx);
+                            });
+                        }
+                    }),
+                },
+                LeaderMenuItem {
+                    key: 'l',
+                    label: SharedString::from("LSP Info"),
+                    action: Box::new(move |window, cx| {
+                        if let Some(this) = weak_self2.upgrade() {
+                            this.update(cx, |this, cx| {
+                                this.leader_menu = None;
+                                this.toggle_lsp_info(window, cx);
+                            });
+                        }
+                    }),
+                },
+            ];
             let menu = cx.new(|cx| LeaderMenu::new(items, cx));
             cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
                 this.leader_menu = None;
@@ -244,6 +409,24 @@ impl ZWindow {
             .detach();
             window.focus(&menu.focus_handle(cx), cx);
             self.leader_menu = Some(menu);
+        }
+        cx.notify();
+    }
+
+    fn toggle_lsp_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lsp_info.is_some() {
+            self.lsp_info = None;
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            let zwindow = cx.entity().clone();
+            let info = cx.new(|cx| LspInfo::new(zwindow, cx));
+            cx.subscribe(&info, |this, _, _: &DismissEvent, cx| {
+                this.lsp_info = None;
+                cx.notify();
+            })
+            .detach();
+            window.focus(&info.focus_handle(cx), cx);
+            self.lsp_info = Some(info);
         }
         cx.notify();
     }
@@ -375,10 +558,14 @@ impl ZWindow {
                 if let Some(path) = lsp::take_cross_file_buffer_path(buffer_id)
                     && let Some(this) = weak_self.upgrade()
                 {
-                    let range = range.clone();
-                    this.update(cx, |this, cx| {
-                        this.open_file_at_point(path, range.start, window, cx);
+                    let range_start = range.start;
+                    window.defer(cx, move |window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.open_file_at_point(path, range_start, window, cx);
+                        });
                     });
+                } else if std::env::var_os("Z_DEBUG_GD").is_some() {
+                    eprintln!("[gd] no path registered for cross-file buffer {buffer_id}");
                 }
             });
             editor
@@ -396,7 +583,15 @@ impl ZWindow {
             cx,
         );
 
+        self.lsp_status.clear_error();
         cx.notify();
+    }
+
+    fn current_cursor_position(&self, cx: &App) -> language::Point {
+        use multi_buffer::ToPoint as _;
+        let snapshot = self.editor.read(cx).buffer().read(cx).read(cx);
+        let anchor = self.editor.read(cx).selections.newest_anchor().head();
+        anchor.to_point(&snapshot)
     }
 
     /// Opens a file and navigates to a specific point.
@@ -407,19 +602,74 @@ impl ZWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(path, window, cx);
-        // Navigate to the target point after opening
+        if !self.nav_in_progress {
+            let current_pos = self.current_cursor_position(cx);
+            self.nav_history.push(self.path.clone(), current_pos);
+        }
+
+        self.open_file(path.clone(), window, cx);
+
         self.editor.update(cx, |editor, cx| {
-            let offset = editor.buffer().read(cx).read(cx).point_to_offset(point);
             editor.change_selections(
                 editor::SelectionEffects::default(),
                 window,
                 cx,
                 |selections| {
-                    selections.select_ranges([offset..offset]);
+                    selections.select_ranges([point..point]);
                 },
             );
         });
+
+        if !self.nav_in_progress {
+            self.nav_history.push(path, point);
+        }
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_pos = self.current_cursor_position(cx);
+        self.nav_history.push(self.path.clone(), current_pos);
+
+        if let Some(entry) = self.nav_history.go_back() {
+            self.nav_in_progress = true;
+            if entry.path != self.path {
+                self.open_file(entry.path, window, cx);
+            }
+            self.editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::default(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([entry.position..entry.position]);
+                    },
+                );
+            });
+            self.nav_in_progress = false;
+        }
+    }
+
+    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.nav_history.go_forward() {
+            self.nav_in_progress = true;
+            if entry.path != self.path {
+                self.open_file(entry.path, window, cx);
+            }
+            self.editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::default(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([entry.position..entry.position]);
+                    },
+                );
+            });
+            self.nav_in_progress = false;
+        }
+    }
+
+    fn status_bar_text(&self) -> SharedString {
+        self.lsp_status.state().display_text()
     }
 
     fn save_file(&self, cx: &App) {
@@ -436,10 +686,48 @@ impl ZWindow {
 
 impl Render for ZWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors();
+        let status_colors = theme.status();
+        let status_text = self.status_bar_text();
+        let state = self.lsp_status.state();
+        let status_bg = match &state {
+            lsp_status::LspState::Ready => colors.status_bar_background,
+            lsp_status::LspState::Indexing { .. } => colors.status_bar_background,
+            lsp_status::LspState::Error { .. } => status_colors.error_background,
+        };
+
         div()
             .size_full()
-            .relative()
-            .child(self.editor.clone())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .child(self.editor.clone())
+                    .when_some(self.leader_menu.clone(), |el, menu| el.child(menu))
+                    .when_some(self.file_finder.clone(), |el, finder| el.child(finder))
+                    .when_some(self.symbol_finder.clone(), |el, finder| el.child(finder))
+                    .when_some(self.lsp_info.clone(), |el, info| el.child(info)),
+            )
+            .child(
+                div()
+                    .h_6()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(status_bg)
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.text_muted)
+                            .child(status_text),
+                    ),
+            )
             .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
                 this.save_file(cx);
             }))
@@ -457,9 +745,15 @@ impl Render for ZWindow {
             .on_action(cx.listener(|this, _: &OpenSymbolFinder, window, cx| {
                 this.toggle_symbol_finder(window, cx);
             }))
-            .when_some(self.leader_menu.clone(), |el, menu| el.child(menu))
-            .when_some(self.file_finder.clone(), |el, finder| el.child(finder))
-            .when_some(self.symbol_finder.clone(), |el, finder| el.child(finder))
+            .on_action(cx.listener(|this, _: &OpenLspInfo, window, cx| {
+                this.toggle_lsp_info(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| {
+                this.go_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
+                this.go_forward(window, cx);
+            }))
     }
 }
 
@@ -512,10 +806,16 @@ pub fn load_keymaps(cx: &mut App) {
     cx.bind_keys(leader_menu::create_leader_menu_keybindings());
     cx.bind_keys(file_finder::create_file_finder_keybindings());
     cx.bind_keys(symbol_finder::create_symbol_finder_keybindings());
+    cx.bind_keys(lsp_info::create_lsp_info_keybindings());
 
     cx.bind_keys([KeyBinding::new(
         "space",
         ToggleLeaderMenu,
         Some("vim_mode == normal"),
     )]);
+
+    cx.bind_keys([
+        KeyBinding::new("ctrl-o", GoBack, Some("vim_mode == normal")),
+        KeyBinding::new("ctrl-i", GoForward, Some("vim_mode == normal")),
+    ]);
 }

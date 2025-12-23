@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui::{App, AppContext as _, Entity, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Entity, Task, WeakEntity};
 use language::{Buffer, Diagnostic, DiagnosticEntry, DiagnosticSet, PointUtf16};
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
 use parking_lot::Mutex;
@@ -34,9 +34,17 @@ fn get_sync_kind(server: &LanguageServer) -> lsp::TextDocumentSyncKind {
         .unwrap_or(lsp::TextDocumentSyncKind::FULL)
 }
 
+type ProgressCallback = Option<
+    Box<dyn Fn(LanguageServerId, String, lsp::WorkDoneProgress, &mut AsyncApp) + Send + Sync>,
+>;
+type MessageCallback =
+    Option<Box<dyn Fn(LanguageServerId, lsp::MessageType, String, &mut AsyncApp) + Send + Sync>>;
+
 pub struct LspRegistry {
     servers: Arc<Mutex<HashMap<ServerKey, ActiveServer>>>,
     next_server_id: Arc<Mutex<usize>>,
+    progress_callback: Arc<Mutex<ProgressCallback>>,
+    message_callback: Arc<Mutex<MessageCallback>>,
 }
 
 impl Default for LspRegistry {
@@ -50,6 +58,8 @@ impl Clone for LspRegistry {
         Self {
             servers: self.servers.clone(),
             next_server_id: self.next_server_id.clone(),
+            progress_callback: self.progress_callback.clone(),
+            message_callback: self.message_callback.clone(),
         }
     }
 }
@@ -59,6 +69,8 @@ impl LspRegistry {
         Self {
             servers: Arc::new(Mutex::new(HashMap::new())),
             next_server_id: Arc::new(Mutex::new(0)),
+            progress_callback: Arc::new(Mutex::new(None)),
+            message_callback: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -67,6 +79,14 @@ impl LspRegistry {
         let current = *id;
         *id += 1;
         LanguageServerId(current)
+    }
+
+    pub fn set_progress_callback(&self, callback: ProgressCallback) {
+        *self.progress_callback.lock() = callback;
+    }
+
+    pub fn set_message_callback(&self, callback: MessageCallback) {
+        *self.message_callback.lock() = callback;
     }
 
     pub fn get_or_start_server(
@@ -106,6 +126,8 @@ impl LspRegistry {
 
         let stderr_capture = Arc::new(Mutex::new(None));
         let servers = self.servers.clone();
+        let progress_callback = self.progress_callback.clone();
+        let message_callback = self.message_callback.clone();
 
         cx.spawn(async move |cx| {
             let server = LanguageServer::new(
@@ -145,10 +167,111 @@ impl LspRegistry {
             }
 
             initialized
+                .on_request::<lsp::request::WorkDoneProgressCreate, _, _>({
+                    move |_params, _cx| async move { Ok(()) }
+                })
+                .detach();
+
+            initialized
+                .on_notification::<lsp::notification::Progress, _>({
+                    let server_id = initialized.server_id();
+                    let progress_callback = progress_callback.clone();
+                    move |params, cx| {
+                        let lsp::ProgressParamsValue::WorkDone(progress) = params.value else {
+                            return;
+                        };
+
+                        let token = match &params.token {
+                            lsp::NumberOrString::String(s) => s.clone(),
+                            lsp::NumberOrString::Number(n) => n.to_string(),
+                        };
+
+                        if std::env::var_os("Z_DEBUG_LSP_PROGRESS").is_some() {
+                            match &progress {
+                                lsp::WorkDoneProgress::Begin(report) => {
+                                    eprintln!(
+                                        "[lsp] {server_id:?} [{token}] begin: {}{}",
+                                        report.title,
+                                        report
+                                            .message
+                                            .as_ref()
+                                            .map(|m| format!(" - {m}"))
+                                            .unwrap_or_default()
+                                    );
+                                }
+                                lsp::WorkDoneProgress::Report(report) => {
+                                    eprintln!(
+                                        "[lsp] {server_id:?} [{token}] report: {}{}",
+                                        report.message.as_deref().unwrap_or("progress"),
+                                        report
+                                            .percentage
+                                            .map(|p| format!(" ({p}%)"))
+                                            .unwrap_or_default()
+                                    );
+                                }
+                                lsp::WorkDoneProgress::End(report) => {
+                                    eprintln!(
+                                        "[lsp] {server_id:?} [{token}] end{}",
+                                        report
+                                            .message
+                                            .as_ref()
+                                            .map(|m| format!(": {m}"))
+                                            .unwrap_or_default()
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(callback) = progress_callback.lock().as_ref() {
+                            callback(server_id, token, progress, cx);
+                        }
+                    }
+                })
+                .detach();
+
+            initialized
                 .on_notification::<lsp::notification::PublishDiagnostics, _>({
                     let servers = servers.clone();
                     move |params, cx| {
                         apply_diagnostics_to_buffer(&servers, server_id, params, cx);
+                    }
+                })
+                .detach();
+
+            initialized
+                .on_notification::<lsp::notification::ShowMessage, _>({
+                    let server_id = initialized.server_id();
+                    let message_callback = message_callback.clone();
+                    move |params, cx| {
+                        if std::env::var_os("Z_DEBUG_LSP_MESSAGE").is_some() {
+                            eprintln!(
+                                "[lsp] {server_id:?} message ({:?}): {}",
+                                params.typ, params.message
+                            );
+                        }
+
+                        if let Some(callback) = message_callback.lock().as_ref() {
+                            callback(server_id, params.typ, params.message, cx);
+                        }
+                    }
+                })
+                .detach();
+
+            initialized
+                .on_notification::<lsp::notification::LogMessage, _>({
+                    let server_id = initialized.server_id();
+                    let message_callback = message_callback.clone();
+                    move |params, cx| {
+                        if std::env::var_os("Z_DEBUG_LSP_MESSAGE").is_some() {
+                            eprintln!(
+                                "[lsp] {server_id:?} log ({:?}): {}",
+                                params.typ, params.message
+                            );
+                        }
+
+                        if let Some(callback) = message_callback.lock().as_ref() {
+                            callback(server_id, params.typ, params.message, cx);
+                        }
                     }
                 })
                 .detach();

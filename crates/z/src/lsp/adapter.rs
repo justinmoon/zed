@@ -561,6 +561,14 @@ impl SemanticsProvider for LspAdapter {
         let buffer = buffer.clone();
 
         Some(cx.spawn(async move |cx| {
+            let debug_gd = std::env::var_os("Z_DEBUG_GD").is_some();
+            if debug_gd {
+                eprintln!(
+                    "[gd] request: uri={} pos={:?}",
+                    uri.as_str(),
+                    lsp_position
+                );
+            }
             let params = lsp::GotoDefinitionParams {
                 text_document_position_params: lsp::TextDocumentPositionParams {
                     text_document: lsp::TextDocumentIdentifier { uri: uri.clone() },
@@ -597,6 +605,9 @@ impl SemanticsProvider for LspAdapter {
                 }
             };
 
+            if response.is_none() && debug_gd {
+                eprintln!("[gd] response: none");
+            }
             let Some(response) = response else {
                 return Ok(None);
             };
@@ -618,6 +629,13 @@ impl SemanticsProvider for LspAdapter {
             let (same_file, cross_file): (Vec<_>, Vec<_>) = lsp_locations
                 .into_iter()
                 .partition(|loc| loc.uri == uri);
+            if debug_gd {
+                eprintln!(
+                    "[gd] response: same_file={} cross_file={}",
+                    same_file.len(),
+                    cross_file.len()
+                );
+            }
 
             let mut links = Vec::new();
 

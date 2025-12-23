@@ -2,9 +2,11 @@
 mod tests {
     use std::{path::PathBuf, sync::Arc};
 
-    use editor::CompletionProvider;
-    use gpui::{TestAppContext, UpdateGlobal as _};
-    use language::LanguageRegistry;
+    use editor::{CompletionProvider, SelectionEffects};
+    use editor::actions::GoToDefinition;
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualContext};
+    use language::{LanguageRegistry, Point};
+    use multi_buffer::ToPoint as _;
     use node_runtime::NodeRuntime;
     use settings::{Settings as _, SettingsStore};
     use theme::ActiveTheme as _;
@@ -1101,24 +1103,25 @@ greet("World");
     }
 
     /// E2E test: verifies that cross-file go-to-definition works in ZWindow.
-    /// This tests the full flow: gd → callback invoked → file opens at correct position.
+    /// This tests the full flow: go-to-definition → navigate_to_hover_links → callback → open_file_at_point.
+    ///
+    /// NOTE: We use .txt files to avoid triggering real LSP servers (rust-analyzer, etc.)
+    /// that could race with our fake server and overwrite the semantics provider.
     #[gpui::test]
     async fn test_zwindow_cross_file_go_to_definition_e2e(cx: &mut TestAppContext) {
-        use editor::SemanticsProvider;
-
         init_test(cx);
 
-        // Create temp files
+        // Create temp files with .txt extension to avoid triggering real LSP servers
         let temp_dir = std::env::temp_dir().join("z_test_e2e_cross_file");
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let lib_path = temp_dir.join("lib.rs");
-        let main_path = temp_dir.join("main.rs");
+        let lib_path = temp_dir.join("lib.txt");
+        let main_path = temp_dir.join("main.txt");
 
-        // lib.rs has the definition on line 2 (0-indexed: line 1)
+        // lib.txt has the definition on line 2 (0-indexed: line 1)
         std::fs::write(
             &lib_path,
-            "// lib.rs\npub fn target_function() {\n    // body\n}\n",
+            "// lib\npub fn target_function() {\n    // body\n}\n",
         )
         .unwrap();
         std::fs::write(
@@ -1129,29 +1132,27 @@ greet("World");
 
         let languages = create_test_language_registry(cx);
 
-        // Create ZWindow with main.rs
-        let window = cx.add_window({
+        // Create ZWindow with main.txt (VisualTestContext for dispatch/update)
+        let (zwindow, cx) = cx.add_window_view({
             let languages = languages.clone();
             let main_content = std::fs::read_to_string(&main_path).unwrap();
             let main_path = main_path.clone();
-            |window, cx| ZWindow::new(main_path, main_content, languages, window, cx)
+            move |window, cx| ZWindow::new(main_path, main_content, languages, window, cx)
         });
 
         // Verify initial state
-        let initial_path = window
-            .read_with(cx, |zwindow, _cx| zwindow.path.clone())
-            .unwrap();
-        assert_eq!(initial_path, main_path, "Should start with main.rs");
+        let initial_path = zwindow.read_with(cx, |zwindow, _cx| zwindow.path.clone());
+        assert_eq!(initial_path, main_path, "Should start with main.txt");
 
         // Set up fake LSP server
         let (server, fake_server) = lsp::FakeLanguageServer::new(
             lsp::LanguageServerId(0),
             lsp::LanguageServerBinary {
-                path: PathBuf::from("rust-analyzer"),
+                path: PathBuf::from("test-language-server"),
                 arguments: vec![],
                 env: None,
             },
-            "rust-analyzer".to_string(),
+            "test-server".to_string(),
             lsp::ServerCapabilities {
                 definition_provider: Some(lsp::OneOf::Left(true)),
                 ..Default::default()
@@ -1159,16 +1160,16 @@ greet("World");
             &mut cx.to_async(),
         );
 
-        let init_params = cx.update(|cx| server.default_initialize_params(false, cx));
+        let init_params = cx.update(|_window, cx| server.default_initialize_params(false, cx));
         let configuration = Arc::new(lsp::DidChangeConfigurationParams {
             settings: serde_json::json!({}),
         });
         let server = cx
-            .update(|cx| server.initialize(init_params, configuration, cx))
+            .update(|_window, cx| server.initialize(init_params, configuration, cx))
             .await
             .expect("server should initialize");
 
-        // Set up handler to return cross-file location pointing to lib.rs line 2
+        // Set up handler to return cross-file location pointing to lib.txt line 2
         let lib_uri = lsp::Uri::from_file_path(&lib_path).unwrap();
         fake_server.set_request_handler::<lsp::request::GotoDefinition, _, _>({
             let lib_uri = lib_uri.clone();
@@ -1194,62 +1195,46 @@ greet("World");
 
         // Create adapter and set it as semantics provider
         let adapter = std::rc::Rc::new(LspAdapter::new(server, main_path.clone()));
-        window
-            .update(cx, |zwindow, _window, cx| {
-                zwindow.editor.update(cx, |editor: &mut editor::Editor, _cx| {
-                    editor.set_semantics_provider(Some(adapter.clone()));
+        zwindow.update(cx, |zwindow, cx| {
+            zwindow.editor.update(cx, |editor: &mut editor::Editor, _cx| {
+                editor.set_semantics_provider(Some(adapter.clone()));
+            });
+        });
+
+        // Place the cursor on target_function in main.txt
+        cx.update_window_entity(&zwindow, |zwindow, window, cx| {
+            zwindow.editor.update(cx, |editor, cx| {
+                let anchor = {
+                    let snapshot = editor.buffer().read(cx).read(cx);
+                    snapshot.anchor_before(Point::new(3, 4)) // "target_function"
+                };
+                editor.change_selections(SelectionEffects::default(), window, cx, |selections| {
+                    selections.select_ranges([anchor..anchor]);
                 });
-            })
-            .unwrap();
-
-        // Get the buffer and create an anchor for testing definitions directly
-        let (buffer, anchor) = window
-            .read_with(cx, |zwindow, cx| {
-                let buffer = zwindow.buffer.clone();
-                let anchor = buffer.read(cx).anchor_before(12); // Inside "target_function"
-                (buffer, anchor)
-            })
-            .unwrap();
-
-        // Call definitions directly on the adapter to verify it works
-        let def_task = cx.update(|cx| {
-            adapter.definitions(
-                &buffer,
-                anchor,
-                editor::GotoDefinitionKind::Symbol,
-                cx,
-            )
+            });
         });
 
-        let definitions = def_task.unwrap().await.unwrap();
-        assert!(
-            definitions.is_some(),
-            "Adapter should return cross-file definitions"
-        );
-        let links = definitions.unwrap();
-        assert_eq!(links.len(), 1, "Should get 1 definition");
-
-        // The target buffer should be different (cross-file)
-        let is_cross_file = cx.update(|_cx| {
-            let target = &links[0].target.buffer;
-            target.entity_id() != buffer.entity_id()
+        // Trigger go-to-definition through the editor action handler
+        let navigation_task = cx.update_window_entity(&zwindow, |zwindow, window, cx| {
+            zwindow.editor.update(cx, |editor, cx| {
+                editor.go_to_definition(&GoToDefinition, window, cx)
+            })
         });
-        assert!(is_cross_file, "Definition should be in a different buffer");
 
-        // Now test the callback mechanism by simulating what navigate_to_hover_links does
-        // Get the target buffer and check if its path was registered
-        let target_buffer_id = cx.update(|cx| links[0].target.buffer.read(cx).remote_id());
+        let navigated = navigation_task.await.unwrap();
+        assert_eq!(navigated, editor::Navigated::Yes);
+        cx.run_until_parked();
 
-        let registered_path = crate::lsp::take_cross_file_buffer_path(target_buffer_id);
-        assert!(
-            registered_path.is_some(),
-            "Cross-file buffer path should be registered"
-        );
-        assert_eq!(
-            registered_path.unwrap(),
-            lib_path,
-            "Registered path should be lib.rs"
-        );
+        let new_path = zwindow.read_with(cx, |zwindow, _cx| zwindow.path.clone());
+        assert_eq!(new_path, lib_path, "Should navigate to lib.txt");
+
+        let cursor_point = zwindow.read_with(cx, |zwindow, cx| {
+            let editor = zwindow.editor.read(cx);
+            let snapshot = editor.buffer().read(cx).read(cx);
+            let anchor = editor.selections.newest_anchor().head();
+            anchor.to_point(&snapshot)
+        });
+        assert_eq!(cursor_point.row, 1, "Cursor should be on lib.txt line 2");
 
         // Cleanup
         std::fs::remove_dir_all(&temp_dir).ok();
