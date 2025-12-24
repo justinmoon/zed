@@ -105,8 +105,9 @@ use gpui::{
     AvailableSpace, Background, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context,
     DispatchPhase, Edges, Entity, EntityInputHandler, EventEmitter, FocusHandle, FocusOutEvent,
     Focusable, FontId, FontWeight, Global, HighlightStyle, Hsla, KeyContext, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, ParentElement, Pixels, PressureStage,
-    Render, ScrollHandle, SharedString, Size, Stateful, Styled, Subscription, Task, TextRun,
+    EntityId, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, ParentElement, Pixels,
+    PressureStage, Render, ScrollHandle, SharedString, Size, Stateful, Styled, Subscription, Task,
+    TextRun,
     TextStyle, TextStyleRefinement, UTF16Selection, UnderlineStyle, UniformListScrollHandle,
     WeakEntity, WeakFocusHandle, Window, div, point, prelude::*, pulsating_between, px, relative,
     size,
@@ -17294,6 +17295,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Navigated>> {
+        let debug_gd = std::env::var_os("Z_DEBUG_GD").is_some();
         // Separate out url and file links, we can only handle one of them at most or an arbitrary number of locations
         let mut first_url_or_file = None;
         let definitions: Vec<_> = definitions
@@ -17325,14 +17327,22 @@ impl Editor {
                 .filter_map(|location| location.transpose())
                 .collect::<Result<_>>()
                 .context("location tasks")?;
-            let mut locations = cx.update(|_, cx| {
-                locations
+            let (mut locations, mut flat_locations): (
+                std::collections::HashMap<Entity<Buffer>, Vec<Range<Point>>>,
+                Vec<(Entity<Buffer>, Range<Point>)>,
+            ) = cx.update(|_, cx| {
+                let mut flat_locations: Vec<(Entity<Buffer>, Range<Point>)> = Vec::new();
+                let grouped = locations
                     .into_iter()
                     .map(|location| {
-                        let buffer = location.buffer.read(cx);
-                        (location.buffer, location.range.to_point(buffer))
+                        let buffer_snapshot = location.buffer.read(cx);
+                        let range = location.range.to_point(buffer_snapshot);
+                        flat_locations.push((location.buffer.clone(), range.clone()));
+                        (location.buffer, range)
                     })
-                    .into_group_map()
+                    .into_group_map();
+
+                (grouped, flat_locations)
             })?;
             let mut num_locations = 0;
             for ranges in locations.values_mut() {
@@ -17340,7 +17350,24 @@ impl Editor {
                 ranges.dedup();
                 num_locations += ranges.len();
             }
+            let mut seen: HashSet<(EntityId, Point, Point)> = HashSet::default();
+            flat_locations.retain(|(buffer, range)| {
+                let key = (buffer.entity_id(), range.start, range.end);
+                if seen.contains(&key) {
+                    false
+                } else {
+                    seen.insert(key);
+                    true
+                }
+            });
 
+            if debug_gd {
+                eprintln!(
+                    "[gd] resolved locations: count={} workspace={}",
+                    num_locations,
+                    workspace.is_some()
+                );
+            }
             if num_locations > 1 {
                 let tab_kind = match kind {
                     Some(GotoDefinitionKind::Implementation) => "Implementations",
@@ -17372,6 +17399,33 @@ impl Editor {
                     .context("buffer title")?;
 
                 let Some(workspace) = workspace else {
+                    if let Some(callback) = editor.update_in(cx, |editor, _, _| {
+                        editor.navigate_to_buffer_callback.clone()
+                    })? {
+                        if let Some((target_buffer, target_range)) = flat_locations.first().cloned()
+                        {
+                            if debug_gd {
+                                eprintln!("[gd] multi-result fallback: opening first location");
+                            }
+                            return editor.update_in(cx, |editor, window, cx| {
+                                let range = editor.range_for_match(&target_range);
+                                let range = collapse_multiline_range(range);
+
+                                if !split
+                                    && Some(&target_buffer)
+                                        == editor.buffer.read(cx).as_singleton().as_ref()
+                                {
+                                    editor.go_to_singleton_buffer_range(range, window, cx);
+                                } else {
+                                    callback(target_buffer, range, window, cx);
+                                }
+                                Navigated::Yes
+                            });
+                        }
+                    }
+                    if debug_gd {
+                        eprintln!("[gd] multi-result navigation unavailable (no workspace)");
+                    }
                     return Ok(Navigated::No);
                 };
 
