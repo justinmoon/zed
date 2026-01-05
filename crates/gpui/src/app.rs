@@ -1,6 +1,7 @@
 use std::{
     any::{TypeId, type_name},
     cell::{BorrowMutError, Ref, RefCell, RefMut},
+    ffi::c_void,
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
@@ -189,6 +190,26 @@ impl Application {
             let cx = &mut *this.borrow_mut();
             on_finish_launching(cx);
         }));
+    }
+
+    /// Start the application without taking ownership of the app's run loop.
+    /// This is intended for embedding GPUI inside an existing NSApplication.
+    pub fn run_embedded<F>(&self, on_finish_launching: F)
+    where
+        F: 'static + FnOnce(&mut App),
+    {
+        let this = self.0.clone();
+        let platform = self.0.borrow().platform.clone();
+        platform.run_embedded(Box::new(move || {
+            let cx = &mut *this.borrow_mut();
+            on_finish_launching(cx);
+        }));
+    }
+
+    /// Run a closure with mutable access to the app state.
+    pub fn update<T>(&self, f: impl FnOnce(&mut App) -> T) -> T {
+        let mut cx = self.0.borrow_mut();
+        f(&mut cx)
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -1007,6 +1028,39 @@ impl App {
                     // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
                     // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
                     // where DispatchTree::root_node_id asserts on empty nodes
+                    let clear = window.draw(cx);
+                    clear.clear();
+
+                    cx.window_handles.insert(id, window.handle);
+                    cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    Ok(handle)
+                }
+                Err(e) => {
+                    cx.windows.remove(id);
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    /// Opens a new window embedded in an existing platform view.
+    pub fn open_embedded_window<V: 'static + Render>(
+        &mut self,
+        host_view: *mut c_void,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> anyhow::Result<WindowHandle<V>> {
+        self.update(|cx| {
+            let id = cx.windows.insert(None);
+            let handle = WindowHandle::new(id);
+            match Window::new_embedded(handle.into(), host_view, options, cx) {
+                Ok(mut window) => {
+                    cx.window_update_stack.push(id);
+                    let root_view = build_root_view(&mut window, cx);
+                    cx.window_update_stack.pop();
+                    window.root.replace(root_view.into());
+                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+
                     let clear = window.draw(cx);
                     clear.clear();
 

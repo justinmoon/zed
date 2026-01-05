@@ -22,6 +22,7 @@ pub mod lsp_info;
 pub mod lsp_status;
 pub mod symbol_finder;
 pub mod test;
+mod embedded;
 
 use crate::lsp::{detect_language_id, LspAdapter, LspRegistry};
 use crate::lsp_info::LspInfo;
@@ -670,6 +671,19 @@ impl ZWindow {
 
     fn status_bar_text(&self) -> SharedString {
         self.lsp_status.state().display_text()
+    }
+
+    pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(text, window, cx));
+    }
+
+    pub fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.editor.focus_handle(cx), cx);
+    }
+
+    pub fn save(&self, cx: &App) {
+        self.save_file(cx);
     }
 
     fn save_file(&self, cx: &App) {

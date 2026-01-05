@@ -44,7 +44,7 @@ use crate::{
     SystemWindowTab, Task, TaskLabel, TaskTiming, ThreadTaskTimings, Window, WindowControlArea,
     hash, point, px, size,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use image::codecs::gif::GifDecoder;
@@ -55,6 +55,7 @@ use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::ops;
@@ -169,6 +170,9 @@ pub(crate) trait Platform: 'static {
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
+    fn run_embedded(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        self.run(on_finish_launching);
+    }
     fn quit(&self);
     fn restart(&self, binary_path: Option<PathBuf>);
     fn activate(&self, ignoring_other_apps: bool);
@@ -210,6 +214,14 @@ pub(crate) trait Platform: 'static {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
+    fn open_embedded_window(
+        &self,
+        _handle: AnyWindowHandle,
+        _host_view: *mut c_void,
+        _options: WindowParams,
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        Err(anyhow!("embedded windows are not supported on this platform"))
+    }
 
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;

@@ -3,10 +3,10 @@ use super::{
 };
 use crate::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor,
-    KeyContext, Keymap, MacDispatcher, MacDisplay, MacWindow, Menu, MenuItem, OsMenu, OwnedMenu,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, Result, SystemMenuType, Task, WindowAppearance,
-    WindowParams, platform::mac::pasteboard::Pasteboard,
+    KeyContext, Keymap, MacDispatcher, MacDisplay, MacEmbeddedWindow, MacWindow, Menu, MenuItem,
+    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result, SystemMenuType, Task,
+    WindowAppearance, WindowParams, platform::mac::pasteboard::Pasteboard,
 };
 use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
@@ -484,6 +484,39 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn run_embedded(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        let mut state = self.0.lock();
+        if state.headless {
+            drop(state);
+            on_finish_launching();
+            return;
+        }
+        state.finish_launching = Some(on_finish_launching);
+        drop(state);
+
+        unsafe {
+            let app = NSApplication::sharedApplication(nil);
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+
+            let app_delegate: id = msg_send![APP_DELEGATE_CLASS, new];
+            let self_ptr = self as *const Self as *const c_void;
+            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+
+            let notification_center: *mut Object =
+                msg_send![class!(NSNotificationCenter), defaultCenter];
+            let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
+            let _: () = msg_send![notification_center, addObserver: app_delegate
+                selector: sel!(onKeyboardLayoutChange:)
+                name: name
+                object: nil
+            ];
+        }
+
+        if let Some(callback) = self.0.lock().finish_launching.take() {
+            callback();
+        }
+    }
+
     fn quit(&self) {
         // Quitting the app causes us to close windows, which invokes `Window::on_close` callbacks
         // synchronously before this method terminates. If we call `Platform::quit` while holding a
@@ -618,6 +651,22 @@ impl Platform for MacPlatform {
             self.foreground_executor(),
             renderer_context,
         )))
+    }
+
+    fn open_embedded_window(
+        &self,
+        handle: AnyWindowHandle,
+        host_view: *mut c_void,
+        options: WindowParams,
+    ) -> Result<Box<dyn PlatformWindow>> {
+        let renderer_context = self.0.lock().renderer_context.clone();
+        Ok(Box::new(MacEmbeddedWindow::open(
+            handle,
+            host_view,
+            options,
+            self.foreground_executor(),
+            renderer_context,
+        )?))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
